@@ -111,6 +111,7 @@ function assertEntryPointWithinDest(destDir: string, entryPoint: string): void {
 class PluginManager {
   private static instance: PluginManager;
   private loadedPlugins: Map<string, LoadedPlugin> = new Map();
+  private respawning: Set<string> = new Set();
   private pluginDir: string;
 
   private constructor() {
@@ -432,6 +433,16 @@ class PluginManager {
         permissionModel: isPluginPermissionModelEnabled(),
         pluginDir: resolvedPluginDir,
         dataDir: getPluginDataDir(this.pluginDir, name),
+        onExit: () => {
+          if (this.respawning.has(name)) return;
+          const current = getPluginByName(name);
+          if (current?.status !== "active") return;
+          this.respawning.add(name);
+          unregisterHooks(name);
+          this.loadedPlugins.delete(name);
+          log.warn("manager.respawn", { name });
+          void this.activate(name).finally(() => this.respawning.delete(name));
+        },
       });
 
       const hookNames: LifecycleHookName[] = [

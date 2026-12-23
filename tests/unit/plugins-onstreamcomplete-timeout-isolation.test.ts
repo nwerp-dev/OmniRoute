@@ -7,7 +7,8 @@
 // other in-flight hook call, and leaves the plugin dead-but-shown-active until a manual
 // deactivate/activate. After the fix, a notification-hook timeout only DROPS the pending
 // call (promise settles, warning logged) and the child keeps serving subsequent hooks.
-// Blocking hooks (onRequest etc.) keep the pre-existing kill-on-timeout semantics.
+// Blocking hooks (onRequest etc.) now also keep the child: a parent event-loop stall
+// is not a hung plugin, and kill-on-timeout left the plugin dead-but-shown-active.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
@@ -155,7 +156,7 @@ export async function onStreamComplete(payload) {
 );
 
 test(
-  "blocking-hook (onRequest) timeout still kills the plugin process (semantics unchanged)",
+  "blocking-hook (onRequest) timeout keeps the plugin process alive",
   { timeout: 30_000 },
   async (t) => {
     const pluginDir = await mkdtemp(join(tmpdir(), "omniroute-plugin-req-timeout-"));
@@ -184,31 +185,31 @@ export async function onRequest(ctx) {
       "utf-8"
     );
 
-    loaded = await loadPlugin(entryPoint, makeManifest("req-timeout-kill", {
+    loaded = await loadPlugin(entryPoint, makeManifest("req-timeout-keep", {
       onRequest: true,
     }), { hookTimeoutMs: HOOK_TIMEOUT_MS });
 
-    // A blocking hook exceeding the timeout: the pre-existing isolation semantics apply —
-    // the misbehaving plugin process is killed.
     await loaded.plugin.onRequest?.({
       requestId: "req-slow",
       body: {},
       metadata: { sleepMs: SLOW_HANDLER_MS },
     } as unknown as PluginContext);
 
-    // Let the SIGTERM land before probing.
-    await new Promise((r) => setTimeout(r, 750));
+    // The slow handler is still running in the child. Wait it out, then prove the
+    // process survived the timeout and can serve the next call.
+    await new Promise((r) => setTimeout(r, SLOW_HANDLER_MS + 500));
 
     await loaded.plugin.onRequest?.({
-      requestId: "req-after-kill",
+      requestId: "req-after-timeout",
       body: {},
       metadata: {},
     } as unknown as PluginContext);
-    await new Promise((r) => setTimeout(r, 1_200));
+    const afterFile = join(pluginDir, "req-after-timeout.json");
+    await waitFor(() => existsSync(afterFile), 5_000);
     assert.ok(
-      !existsSync(join(pluginDir, "req-after-kill.json")),
-      "a timed-out BLOCKING hook must still kill the plugin process — the kill-on-timeout " +
-        "semantics for onRequest must not be relaxed by the notification-hook fix"
+      existsSync(afterFile),
+      "a timed-out BLOCKING hook must keep the plugin process — subsequent onRequest " +
+        "calls must still reach the plugin"
     );
   }
 );

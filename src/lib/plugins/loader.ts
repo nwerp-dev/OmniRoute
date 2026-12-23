@@ -22,17 +22,16 @@ import { buildPermissionModelArgs } from "./permissionModel";
 
 const log = logger("PLUGIN_LOADER");
 
-const DEFAULT_HOOK_TIMEOUT = 10_000;
+// Board production: 10s was shorter than the event-loop stalls seen under Claude Code
+// load after the 3.8.55 start, so a healthy plugin looked hung and was killed.
+const DEFAULT_HOOK_TIMEOUT = 30_000;
 const SIGKILL_GRACE_MS = 3_000;
 
 // One-way notification hooks: no return value is consumed and they fire per-request
 // (onStreamComplete fires once per completed stream). A timeout on one of these only
-// DROPS the pending call — it must never kill the child process, because the
-// kill-on-timeout path below has no respawn: one slow delivery (e.g. a plugin posting
-// usage to a slow remote sink) would reject every in-flight hook call and leave the
-// plugin dead-but-shown-active until a manual deactivate/activate. Blocking hooks
-// (onRequest/onResponse/onError) and the rarely-fired lifecycle hooks keep the
-// kill-on-timeout isolation semantics.
+// DROPS the pending call. Blocking hooks used to SIGTERM the child on timeout; with no
+// respawn that left the plugin dead-but-shown-active. Timeouts now fail open and keep
+// the child: a parent event-loop stall is not a hung plugin.
 const NOTIFICATION_HOOKS: ReadonlySet<string> = new Set(["onStreamComplete"]);
 
 // #8395: stdout/stderr forwarding hygiene — cap how much of a plugin's own console
@@ -67,9 +66,12 @@ export interface LoadPluginOptions {
   /** Plugin data directory, opened by `file-read` / `file-write` under the permission model. */
   dataDir?: string;
 
-  /** Per-call IPC hook timeout in ms. Defaults to DEFAULT_HOOK_TIMEOUT (10s); injectable
+  /** Per-call IPC hook timeout in ms. Defaults to DEFAULT_HOOK_TIMEOUT (30s); injectable
    *  so tests can exercise the timeout paths without waiting out the production value. */
   hookTimeoutMs?: number;
+  /** Called after the child exits, including a crash. Cleanup sets a flag so a
+   *  deliberate stop is not treated as a crash. */
+  onExit?: (code: number | null) => void;
 }
 
 /**
@@ -316,6 +318,7 @@ export async function loadPlugin(
     log.error("loader.process_error", { name: manifest.name, error: err.message });
   });
 
+  let stopping = false;
   child.on("exit", (code) => {
     log.info("loader.process_exit", { name: manifest.name, code });
     for (const [, pending] of pendingCalls) {
@@ -324,10 +327,11 @@ export async function loadPlugin(
     }
     pendingCalls.clear();
     removeHostScript(hostScriptPath);
+    if (!stopping) options.onExit?.(code);
   });
 
-  // Call a hook in the child process with a timeout. Blocking/lifecycle hooks escalate
-  // SIGTERM → SIGKILL on timeout; NOTIFICATION_HOOKS only drop the pending call.
+  // Call a hook in the child process with a timeout. Timeouts fail open and keep the
+  // child; NOTIFICATION_HOOKS resolve undefined so a late reply is ignored.
   const callHook = (hook: string, payload: unknown, timeout = hookTimeoutMs): Promise<unknown> => {
     return new Promise((resolve, reject) => {
       const id = String(++callCounter);
@@ -346,9 +350,11 @@ export async function loadPlugin(
           resolve(undefined);
           return;
         }
-        child.kill("SIGTERM");
-        // Escalate to SIGKILL if plugin ignores SIGTERM
-        escalateToSigkill(child);
+        log.warn("plugin.hook_timeout_kept_alive", {
+          name: manifest.name,
+          hook,
+          timeout,
+        });
         reject(new Error(`Plugin hook '${hook}' timed out after ${timeout}ms`));
       }, timeout);
 
@@ -451,6 +457,7 @@ export async function loadPlugin(
   });
 
   const cleanup = () => {
+    stopping = true;
     child.kill("SIGTERM");
     // Escalate to SIGKILL after grace period
     escalateToSigkill(child);
